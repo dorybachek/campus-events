@@ -1,0 +1,278 @@
+# Сначала запрещаем весь входящий и исходящий трафик в events-edge. Далее
+# каждый нужный маршрут добавляется отдельным разрешением.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: events-edge
+spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
+---
+# Запрет по умолчанию в events-app изолирует API и worker. Для соединения
+# между изолированными сторонами должны совпасть разрешённый egress у
+# источника и ingress у назначения.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: events-app
+spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
+---
+# Запрет по умолчанию в events-data изолирует PostgreSQL, Redis и RabbitMQ от
+# нерелевантных клиентов.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: events-data
+spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
+---
+# Подам периметра нужен CoreDNS для поиска внутренних сервисов. Разрешаем DNS
+# только нужным pod kube-system на UDP и TCP 53.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dns
+  namespace: events-edge
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+# Такое же минимальное DNS-разрешение для API и worker.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dns
+  namespace: events-app
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+# Такое же минимальное DNS-разрешение для хранилищ и операторских процессов
+# внутри events-data.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dns
+  namespace: events-data
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+# Базовый HTTP-вход первого Kubernetes-этапа. После установки HAProxy правило
+# с тем же именем ограничивается источником балансировщика.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-ingress
+  namespace: events-edge
+spec:
+  podSelector:
+    matchLabels: {app: frontend}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{protocol: TCP, port: 8080}]
+---
+# На первом этапе Nginx может пересылать /api непосредственно к API. Когда
+# маршрутом управляет HAProxy, это отдельное разрешение удаляется скриптом
+# этапа 6.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-to-api
+  namespace: events-edge
+spec:
+  podSelector:
+    matchLabels: {app: frontend}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-app}
+          podSelector:
+            matchLabels: {app: api}
+      ports: [{protocol: TCP, port: 8000}]
+---
+# Вход на прикладной API на ранней схеме разрешают Nginx и worker. Позже
+# отдельное правило подключает HAProxy, а исходное оставляет только worker.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-ingress
+  namespace: events-app
+spec:
+  podSelector:
+    matchLabels: {app: api}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-edge}
+          podSelector:
+            matchLabels: {app: frontend}
+        - podSelector:
+            matchLabels: {app: worker}
+      ports: [{protocol: TCP, port: 8000}]
+---
+# Worker через внутренний API читает исходные записи и сохраняет готовый CSV.
+# Подключается к порту приложения, без выхода к базе напрямую.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker-to-api
+  namespace: events-app
+spec:
+  podSelector:
+    matchLabels: {app: worker}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: api}
+      ports: [{protocol: TCP, port: 8000}]
+---
+# API может читать и обновлять кэш Redis. Правило фиксирует нужные namespace,
+# pod и порт.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-to-redis
+  namespace: events-app
+spec:
+  podSelector:
+    matchLabels: {app: api}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-data}
+          podSelector:
+            matchLabels: {app: redis}
+      ports: [{protocol: TCP, port: 6379}]
+---
+# Входящая сторона разрешения Redis принимает TCP 6379 только из API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-ingress
+  namespace: events-data
+spec:
+  podSelector:
+    matchLabels: {app: redis}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-app}
+          podSelector:
+            matchLabels: {app: api}
+      ports: [{protocol: TCP, port: 6379}]
+---
+# API публикует задачи, worker получает их на AMQP-порту RabbitMQ. Разрешение
+# охватывает только эти два клиента.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: app-to-rabbitmq
+  namespace: events-app
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [api, worker]}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-data}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: rabbitmq}
+      ports: [{protocol: TCP, port: 5672}]
+---
+# Разрешаем AMQP от приложения и отдельные служебные порты между узлами
+# RabbitMQ для работы кластера и quorum-очереди.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rabbitmq
+  namespace: events-data
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: rabbitmq}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-app}
+          podSelector:
+            matchExpressions:
+              - {key: app, operator: In, values: [api, worker]}
+      ports: [{protocol: TCP, port: 5672}]
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: rabbitmq}
+      ports:
+        - {protocol: TCP, port: 4369}
+        - {protocol: TCP, port: 25672}
+        - {protocol: TCP, port: 35672, endPort: 35682}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: rabbitmq}
+      ports:
+        - {protocol: TCP, port: 4369}
+        - {protocol: TCP, port: 25672}
+        - {protocol: TCP, port: 35672, endPort: 35682}
+---
+# База принимает прикладной SQL от API. Её экземпляры и оператор используют
+# отдельные разрешения для репликации и управления.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres
+  namespace: events-data
+spec:
+  podSelector:
+    matchLabels: {cnpg.io/cluster: events-pg}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-app}
+          podSelector:
+            matchLabels: {app: api}
+      ports: [{protocol: TCP, port: 5432}]
+    - from:
+        - podSelector:
+            matchLabels: {cnpg.io/cluster: events-pg}
+      ports: [{protocol: TCP, port: 5432}, {protocol: TCP, port: 8000}]
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: cnpg-system}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: cloudnative-pg}
+      ports: [{protocol: TCP, port: 8000}]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {cnpg.io/cluster: events-pg}
+      ports: [{protocol: TCP, port: 5432}, {protocol: TCP, port: 8000}]

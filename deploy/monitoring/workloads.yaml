@@ -1,0 +1,233 @@
+# Отдельная учётная запись Prometheus, с которой он читает нужные сведения из
+# Kubernetes.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: events-monitoring
+---
+# Роль разрешает list и watch для pod. deploy-stage9.sh привязывает её в
+# выбранных namespace, где нужно обнаруживать метрики.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: events-prometheus-pod-discovery
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+---
+# Доступ только на GET /metrics у Kubernetes API. Этот путь отличается от
+# списка объектов Kubernetes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: events-prometheus-api-metrics
+rules:
+  - nonResourceURLs: [/metrics]
+    verbs: [get]
+---
+# ClusterRoleBinding назначает службу Prometheus получателем разрешения
+# читать метрики Kubernetes API.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: events-prometheus-api-metrics
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: events-prometheus-api-metrics
+subjects:
+  - {kind: ServiceAccount, name: prometheus, namespace: events-monitoring}
+---
+# Отдельный PVC хранит временные ряды. Данные не пропадают при замене pod
+# Prometheus.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus
+  namespace: events-monitoring
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 2Gi}
+---
+# Prometheus собирает метрики и хранит их в локальной TSDB. Срок и размер
+# хранения ограничены, чтобы стенд не занимал весь диск.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: events-monitoring
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: prometheus}
+  template:
+    metadata:
+      labels: {app: prometheus}
+    spec:
+      serviceAccountName: prometheus
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, fsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.5.1
+          imagePullPolicy: Never
+          args:
+            - --config.file=/etc/events/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=7d
+            - --storage.tsdb.retention.size=1200MB
+          ports:
+            - {name: http, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /-/ready, port: http}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 600m, memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/events, readOnly: true}
+            - {name: data, mountPath: /prometheus}
+      volumes:
+        - name: config
+          configMap: {name: prometheus-config}
+        - name: data
+          persistentVolumeClaim: {claimName: prometheus}
+---
+# Внутренний URL Prometheus используют Grafana и проверки. На ноутбуке его
+# можно открыть отдельным пробросом.
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: events-monitoring
+spec:
+  selector: {app: prometheus}
+  ports:
+    - {name: http, port: 9090}
+---
+# DaemonSet размещает node-exporter на каждом узле. Он читает нужные
+# показатели Linux из смонтированных proc и sys, доступных только на чтение.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-exporter
+  namespace: events-monitoring
+spec:
+  selector:
+    matchLabels: {app: node-exporter}
+  template:
+    metadata:
+      labels: {app: node-exporter}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: node-exporter
+          image: prom/node-exporter:v1.10.2
+          imagePullPolicy: Never
+          args:
+            - --path.procfs=/host/proc
+            - --path.sysfs=/host/sys
+            - --no-collector.filesystem
+            - --no-collector.netdev
+            - --no-collector.netstat
+            - --no-collector.sockstat
+          ports:
+            - {name: metrics, containerPort: 9100}
+          resources:
+            requests: {cpu: 20m, memory: 24Mi}
+            limits: {cpu: 150m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: proc, mountPath: /host/proc, readOnly: true}
+            - {name: sys, mountPath: /host/sys, readOnly: true}
+      volumes:
+        - name: proc
+          hostPath: {path: /proc, type: Directory}
+        - name: sys
+          hostPath: {path: /sys, type: Directory}
+---
+# Том Grafana сохраняет её служебную базу, в том числе локальные настройки и
+# пользовательские данные.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: grafana
+  namespace: events-monitoring
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 1Gi}
+---
+# Grafana загружает описания Prometheus и дашборда из файлов ConfigMap.
+# Первичный пароль администратора приходит из Secret.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: events-monitoring
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: grafana}
+  template:
+    metadata:
+      labels: {app: grafana}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 472, fsGroup: 472, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: grafana
+          image: grafana/grafana:12.4.3
+          imagePullPolicy: Never
+          env:
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: grafana-admin, key: password}
+            - {name: GF_USERS_ALLOW_SIGN_UP, value: "false"}
+            - {name: GF_ANALYTICS_REPORTING_ENABLED, value: "false"}
+            - {name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false"}
+            - {name: GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES, value: "false"}
+            - {name: GF_PLUGINS_PUBLIC_KEY_RETRIEVAL_DISABLED, value: "true"}
+            - {name: GF_PLUGINS_PREINSTALL_DISABLED, value: "true"}
+            - {name: GF_METRICS_ENABLED, value: "true"}
+          ports:
+            - {name: metrics, containerPort: 3000}
+          readinessProbe:
+            httpGet: {path: /api/health, port: metrics}
+          resources:
+            requests: {cpu: 80m, memory: 96Mi}
+            limits: {cpu: 500m, memory: 384Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/grafana}
+            - {name: provisioning, mountPath: /etc/grafana/provisioning/datasources/prometheus.yaml, subPath: datasource.yaml, readOnly: true}
+            - {name: provisioning, mountPath: /etc/grafana/provisioning/dashboards/campus.yaml, subPath: dashboards.yaml, readOnly: true}
+            - {name: dashboard, mountPath: /etc/events/dashboards, readOnly: true}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: grafana}
+        - name: provisioning
+          configMap: {name: grafana-provisioning}
+        - name: dashboard
+          configMap: {name: grafana-dashboards}
+---
+# Веб-интерфейс Grafana находится за внутренним Service. Команда
+# observability-on открывает доступ через локальный проброс.
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: events-monitoring
+spec:
+  selector: {app: grafana}
+  ports:
+    - {name: http, port: 3000, targetPort: metrics}

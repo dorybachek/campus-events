@@ -1,0 +1,16 @@
+# Caddy принимает HTTPS на контейнерном порту 8443. TLS использует
+# локальный сертификат из Kubernetes Secret. Общий upstream
+# проверяет IP административного входа и отправляет запросы HAProxy.
+{
+    admin off
+    auto_https disable_redirects
+    servers {
+        protocols h1 h2
+    }
+}
+
+https://:8443 {
+    tls /run/tls/tls.crt /run/tls/tls.key
+    log
+    import /etc/caddy/upstream.caddy
+}

@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>События кампуса</title>
+  <link rel="stylesheet" href="/styles.css">
+  <!--
+    defer откладывает выполнение JS до разбора всей разметки.
+    Тогда код может сразу найти формы и диалоги по их id.
+  -->
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <!--
+    Верхняя навигация для одного HTML-документа. app.js включает вкладки
+    после проверки сессии и показывает активный раздел через aria-pressed.
+  -->
+  <header class="site-header">
+    <div class="shell header-content">
+      <a class="wordmark" href="/">Кампус<span> / </span>События</a>
+      <nav aria-label="Разделы">
+        <button type="button" id="catalog-tab" class="tab" aria-pressed="true">Каталог</button>
+        <button type="button" id="manage-tab" class="tab" aria-pressed="false" hidden>Управление</button>
+        <button type="button" id="users-tab" class="tab" aria-pressed="false" hidden>Пользователи</button>
+        <span id="account" hidden></span>
+        <button type="button" id="signin" class="secondary" hidden>Войти</button>
+        <button type="button" id="signout" class="secondary" hidden>Выйти</button>
+      </nav>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="intro">
+      <div>
+        <h1 id="view-title">События кампуса</h1>
+        <p id="view-description">Выберите мероприятие и забронируйте место.</p>
+      </div>
+      <button type="button" id="new-event" hidden>Создать событие</button>
+      <button type="button" id="new-user" hidden>Создать пользователя</button>
+    </section>
+    <!--
+      Область коротких уведомлений. role=status помогает скринридеру озвучить
+      изменения, когда JavaScript вставляет результат операции.
+    -->
+    <p id="status" class="status" role="status" hidden></p>
+    <!--
+      Пользователи, каталог и выгрузки заполняются данными через JavaScript.
+      Изначально виден каталог. Остальные разделы открываются по режиму
+      страницы и при наличии соответствующей роли.
+    -->
+    <section id="users" class="reports" aria-label="Пользователи" hidden>
+      <ul id="user-list"></ul>
+    </section>
+    <section id="events" class="event-list" aria-label="Мероприятия"></section>
+    <section id="reports" class="reports" aria-labelledby="reports-title" hidden>
+      <div class="section-header">
+        <h2 id="reports-title">Выгрузки участников</h2>
+        <button type="button" id="refresh-reports" class="secondary">Проверить статус</button>
+      </div>
+      <ul id="report-list"></ul>
+    </section>
+  </main>
+  <!--
+    Нативные диалоги браузера. app.js привязывает отправку форм и закрытие
+    кнопками data-close, а сервер валидирует все полученные поля.
+  -->
+  <dialog id="login-dialog">
+    <form id="login-form">
+      <h2>Вход в аккаунт</h2>
+      <label>Имя пользователя <input name="username" required autocomplete="username" maxlength="40"></label>
+      <label>Пароль <input name="password" required type="password" autocomplete="current-password" maxlength="128"></label>
+      <p class="form-error" role="alert" hidden></p>
+      <div class="actions">
+        <button type="button" class="secondary" data-close>Закрыть</button>
+        <button type="submit">Войти</button>
+      </div>
+    </form>
+  </dialog>
+  <!--
+    Администратор может создать студента или организатора. Значения role
+    совпадают с допустимыми значениями в модели UserInput на сервере.
+  -->
+  <dialog id="user-dialog">
+    <form id="user-form">
+      <h2>Создать пользователя</h2>
+      <label>Имя пользователя <input name="username" required autocomplete="off" minlength="3" maxlength="40"></label>
+      <label>Пароль <input name="password" required type="password" autocomplete="new-password" minlength="12" maxlength="128"></label>
+      <label>Роль
+        <select name="role">
+          <option value="student">Студент</option>
+          <option value="organizer">Организатор</option>
+        </select>
+      </label>
+      <p class="form-error" role="alert" hidden></p>
+      <div class="actions">
+        <button type="button" class="secondary" data-close>Закрыть</button>
+        <button type="submit">Создать</button>
+      </div>
+    </form>
+  </dialog>
+  <!--
+    Одна форма для создания и правки. Атрибуты min, max и required помогают
+    пользователю заполнить форму, а предельные значения проверяет API.
+  -->
+  <dialog id="event-dialog">
+    <form id="event-form">
+      <h2 id="event-form-title">Новое событие</h2>
+      <label>Название <input name="title" required maxlength="120"></label>
+      <label>Описание <textarea name="description" maxlength="1000" rows="3"></textarea></label>
+      <div class="form-row">
+        <label>Дата и время <input name="starts_at" type="datetime-local" required></label>
+        <label>Вместимость <input name="capacity" type="number" min="1" max="1000" value="10" required></label>
+      </div>
+      <p class="form-error" role="alert" hidden></p>
+      <div class="actions">
+        <button type="button" class="secondary" data-close>Закрыть</button>
+        <button type="submit">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
+  <!--
+    Форма отправляет имя участника. Ключ повтора запроса создаётся в app.js
+    и поэтому отдельного поля для него в разметке нет.
+  -->
+  <dialog id="booking-dialog">
+    <form id="booking-form">
+      <h2>Запись на мероприятие</h2>
+      <p id="booking-event"></p>
+      <label>Имя для записи <input name="attendee" required maxlength="80" autocomplete="off"></label>
+      <p class="form-error" role="alert" hidden></p>
+      <div class="actions">
+        <button type="button" class="secondary" data-close>Закрыть</button>
+        <button type="submit">Подтвердить запись</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

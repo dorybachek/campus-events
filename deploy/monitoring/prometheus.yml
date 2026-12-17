@@ -1,0 +1,60 @@
+# Периодический сбор метрик. scrape_interval — как часто Prometheus
+# опрашивает цель, scrape_timeout — сколько ждёт одного ответа.
+global:
+  scrape_interval: 10s
+  scrape_timeout: 5s
+
+# Правила оповещений и адреса Alertmanager добавляются после установки
+# этапа 10. До этого Prometheus собирает и отображает метрики.
+rule_files: [/etc/events/*.rules.yml]
+
+alerting:
+  alertmanagers:
+    - file_sd_configs:
+        - files: [/etc/events/alertmanagers*.json]
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: [127.0.0.1:9090]
+
+  # Служебные показатели Kubernetes API собираются по HTTPS с токеном
+  # ServiceAccount и CA кластера.
+  - job_name: kubernetes-apiserver
+    scheme: https
+    authorization:
+      credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    static_configs:
+      - targets: [kubernetes.default.svc:443]
+
+  # Подключаем discovery Kubernetes. Оставляем только работающие pod
+  # и известные именованные порты метрик. Метки job, namespace, pod
+  # и node помогают сгруппировать данные в Grafana.
+  - job_name: kubernetes-pods
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [events-app, events-data, events-edge, events-monitoring, kube-system, cnpg-system, rabbitmq-system, cert-manager]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_phase]
+        regex: Running
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_container_port_name]
+        regex: '(api|worker|caddy|haproxy|nginx-exporter|redis-exporter|postgres|node-exporter|grafana|coredns|operator|manager);metrics|rabbitmq;prometheus|cert-manager-(controller|cainjector|webhook);http-metrics'
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_container_name]
+        target_label: job
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+    # У метрик лимита запросов не сохраняем серии с непустым ключом IP.
+    # Для оповещения используется общий счётчик зоны.
+    metric_relabel_configs:
+      - source_labels: [__name__, key]
+        regex: 'caddy_rate_limit_.+;.+'
+        action: drop

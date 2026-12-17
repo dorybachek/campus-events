@@ -1,0 +1,34 @@
+# Эти выражения вычисляет Prometheus. При выполнении условия он
+# передаёт Alertmanager имя правила, важность и описание.
+groups:
+  - name: campus-security
+    interval: 5s
+    rules:
+      # CRITICAL возникает, если двадцать секунд нет ни одного worker
+      # с успешным сбором метрик. RabbitMQ сохраняет задания, пока
+      # обработчик недоступен.
+      - alert: CampusWorkerUnavailable
+        expr: absent(up{job="worker"} == 1)
+        for: 20s
+        labels:
+          severity: critical
+        annotations:
+          summary: Обработчик выгрузок недоступен
+          description: Prometheus не видит ни одного работающего worker. Новые CSV ждут в очереди.
+      # WARNING смотрит агрегированный счётчик ограничений частоты за две минуты.
+      # Второй случай учитывает появление ненулевого ряда после запуска
+      # шлюза, когда всех прошлых отсчётов ещё может не быть.
+      - alert: CampusWafRateLimit
+        expr: |
+          sum(
+            increase(caddy_rate_limit_declined_requests_total{zone="public-ip",key=""}[2m])
+            or (
+              (caddy_rate_limit_declined_requests_total{zone="public-ip",key=""} > 0)
+              unless caddy_rate_limit_declined_requests_total{zone="public-ip",key=""} offset 2m
+            )
+          ) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: WAF ограничил частоту запросов
+          description: За последние две минуты вход сработал на лимите и вернул HTTP 429.

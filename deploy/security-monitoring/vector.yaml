@@ -1,0 +1,148 @@
+# Vector читает журналы подов из файлов узла и хранит буферы на своём томе.
+# Поток сначала фильтруется и нормализуется, затем отправляется
+# нескольким независимо работающим приёмникам.
+data_dir: /var/lib/vector
+api:
+  enabled: true
+  address: 0.0.0.0:8686
+
+sources:
+  pods:
+    type: kubernetes_logs
+    self_node_name: ${VECTOR_SELF_NODE_NAME}
+    auto_partial_merge: true
+    max_line_bytes: 32768
+
+transforms:
+  # Оставляем компоненты приложения, инфраструктуры и мониторинга.
+  # Это ограничивает объём логов и не захватывает все произвольные
+  # приложения, которые могли бы работать в том же Kubernetes.
+  campus_pods:
+    type: filter
+    inputs: [pods]
+    condition: |
+      namespace = string(.kubernetes.pod_namespace) ?? ""
+      includes(["events-app", "events-data", "events-edge", "events-monitoring",
+                "kube-system", "cnpg-system", "rabbitmq-system", "cert-manager"], namespace)
+
+  # Приводим каждый журнал к общим полям времени, компонента, namespace,
+  # pod, узла и сообщения. Для access-лога Caddy сохраняем путь и статус,
+  # удаляя заголовки и параметры запроса перед отправкой.
+  event:
+    type: remap
+    inputs: [campus_pods]
+    source: |
+      component = string(.kubernetes.container_name) ?? "unknown"
+      text = string(.message) ?? ""
+      event_time = .timestamp
+      namespace = .kubernetes.pod_namespace
+      pod = .kubernetes.pod_name
+      node = .kubernetes.pod_node_name
+      stream = .stream
+
+      . = {
+        "timestamp": event_time,
+        "component": component,
+        "namespace": namespace,
+        "pod": pod,
+        "node": node,
+        "stream": stream,
+        "message": text
+      }
+
+      # Retain Caddy's access fields without shipping HTTP headers or query strings.
+      if component == "caddy" {
+        payload, error = parse_json(text)
+        if error == null && is_object(payload) {
+          del(payload.request.headers)
+          del(payload.resp_headers)
+          uri = string(payload.request.uri) ?? ""
+          if uri != "" {
+            payload.request.uri = split(uri, "?")[0]
+          }
+          if exists(payload.status) {
+            .http_status = to_int(payload.status) ?? null
+          }
+          .message = encode_json(payload)
+        }
+      }
+
+  # Регулярные ответы API о готовности заполняют журнал. Убираем
+  # успешные пробы, оставляя сбои и пользовательские запросы.
+  skip_successful_probes:
+    type: filter
+    inputs: [event]
+    condition: |
+      text = string!(.message)
+      .component != "api" || !(contains(text, "GET /health/ready") && contains(text, "200 OK"))
+
+  # Graylog принимает формат GELF. Поля с подчёркиванием передаются
+  # как дополнительные поля. Время в GELF выражено секундами и долями.
+  gelf:
+    type: remap
+    inputs: [skip_successful_probes]
+    source: |
+      epoch = to_unix_timestamp(timestamp!(.timestamp), unit: "milliseconds")
+      . = {
+        "version": "1.1",
+        "host": string(.node) ?? "k3s",
+        "short_message": .message,
+        "timestamp": to_float(epoch) / 1000.0,
+        "_component": .component,
+        "_namespace": .namespace,
+        "_pod": .pod,
+        "_stream": .stream,
+        "_http_status": .http_status
+      }
+      if !is_integer(._http_status) { del(._http_status) }
+
+# Каждое направление имеет собственную дисковую очередь с лимитом 512 МиБ.
+# При переполнении этого направления отбрасываются новые записи,
+# а остальным направлениям это не мешает.
+sinks:
+  # HEC — HTTP Event Collector Splunk. Токен у Vector приходит из Secret,
+  # а sourcetype задаёт тип документа для последующего поиска.
+  splunk:
+    type: splunk_hec_logs
+    inputs: [skip_successful_probes]
+    endpoint: http://splunk.events-security.svc.cluster.local:8088
+    default_token: ${SPLUNK_HEC_TOKEN}
+    index: main
+    sourcetype: campus:json
+    encoding: {codec: json}
+    healthcheck: {enabled: false}
+    buffer: &disk_queue {type: disk, max_size: 536870912, when_full: drop_newest}
+
+  # Logstash принимает NDJSON. Это последовательность JSON-объектов,
+  # каждый в своей строке, чтобы можно было передавать пачки записей.
+  elk:
+    type: http
+    inputs: [skip_successful_probes]
+    uri: http://logstash.events-security.svc.cluster.local:8080
+    method: post
+    encoding: {codec: json}
+    framing: {method: newline_delimited}
+    request:
+      headers: {Content-Type: application/x-ndjson}
+    batch: {max_events: 100, timeout_secs: 2}
+    healthcheck: {enabled: false}
+    buffer: *disk_queue
+
+  # Вход GELF принимает сообщения по HTTP. Авторизация Bearer ограничивает
+  # доступ к входу токеном на стороне сбора и приёмника.
+  graylog:
+    type: http
+    inputs: [gelf]
+    uri: http://graylog.events-security.svc.cluster.local:12201/gelf
+    method: post
+    encoding: {codec: json}
+    framing: {method: newline_delimited}
+    auth:
+      strategy: bearer
+      token: ${GRAYLOG_GELF_TOKEN}
+    request:
+      headers:
+        Content-Type: application/x-ndjson
+    batch: {max_events: 50, timeout_secs: 2}
+    healthcheck: {enabled: false}
+    buffer: *disk_queue

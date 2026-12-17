@@ -1,0 +1,55 @@
+# Конфигурация итогового HTTPS-входа с Coraza. Внутри route правила
+# идут в явном порядке, чтобы лимит запросов, проверка WAF, ACL
+# и обратный прокси работали последовательно.
+{
+    admin off
+    metrics
+    auto_https disable_redirects
+    servers {
+        protocols h1 h2
+    }
+    order coraza_waf first
+}
+
+# Отдельный служебный порт для Prometheus. Вне /metrics этот
+# слушатель возвращает 404 и не обслуживает пользовательское API.
+http://:9180 {
+    handle /metrics {
+        metrics
+    }
+    handle {
+        respond 404
+    }
+}
+
+https://:8443 {
+    tls /run/tls/tls.crt /run/tls/tls.key
+    log
+
+    route {
+        # Окно привязано к IP исходного соединения. Единичный pod Caddy
+        # ведёт единый счётчик на протяжении своей работы.
+        rate_limit {
+            zone public-ip {
+                key {http.request.remote.host}
+                window 60s
+                events 10
+            }
+        }
+        # Coraza анализирует метод и тело запроса до передачи в приложение.
+        # Ограничения по размеру работают при проверке заголовка и при
+        # чтении самого тела.
+        coraza_waf {
+            directives `
+                SecRuleEngine On
+                SecRequestBodyAccess On
+                SecRequestBodyLimit 16384
+                SecRequestBodyInMemoryLimit 16384
+                SecRequestBodyLimitAction Reject
+                SecRule REQUEST_METHOD "!@rx ^(GET|HEAD|POST|PUT|DELETE)$" "id:1001,phase:1,deny,status:405,log,msg:'Method outside campus application allowlist'"
+                SecRule REQUEST_HEADERS:Content-Length "@gt 16384" "id:1002,phase:1,deny,status:413,log,msg:'Request body exceeds 16 KiB'"
+            `
+        }
+        import /etc/caddy/upstream.caddy
+    }
+}

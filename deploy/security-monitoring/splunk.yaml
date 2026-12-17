@@ -1,0 +1,148 @@
+# PVC для конфигурации Splunk. Сохраняет параметры экземпляра и входа HEC
+# после выключения pod.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: splunk-etc
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+# Отдельный том для проиндексированных данных Splunk.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: splunk-data
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 3Gi
+---
+# Splunk принимает журналы через HEC с токеном из Secret. Веб-приложение
+# поиска использует отдельный пароль администратора. InitContainer готовит
+# пустые тома до первого запуска.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: splunk
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: &id001
+      app: splunk
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: splunk
+        image: docker.io/splunk/splunk:9.4-rhel9
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: web
+          containerPort: 8000
+        - name: hec
+          containerPort: 8088
+        - name: management
+          containerPort: 8089
+        resources:
+          requests:
+            cpu: 200m
+            memory: 512Mi
+          limits:
+            cpu: '2'
+            memory: 1800Mi
+        env:
+        - name: SPLUNK_START_ARGS
+          value: --accept-license
+        - name: SPLUNK_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: splunk-access
+              key: SPLUNK_PASSWORD
+        - name: SPLUNK_HEC_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: splunk-access
+              key: SPLUNK_HEC_TOKEN
+        volumeMounts:
+        - name: splunk-etc
+          mountPath: /opt/splunk/etc
+        - name: splunk-data
+          mountPath: /opt/splunk/var
+        - name: splunk-defaults
+          mountPath: /tmp/defaults
+          readOnly: true
+        startupProbe:
+          httpGet: &id002
+            path: /en-US/account/login
+            port: web
+          periodSeconds: 5
+          failureThreshold: 84
+        readinessProbe:
+          httpGet: *id002
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+      - name: splunk-etc
+        persistentVolumeClaim:
+          claimName: splunk-etc
+      - name: splunk-data
+        persistentVolumeClaim:
+          claimName: splunk-data
+      - name: splunk-defaults
+        configMap:
+          name: splunk-defaults
+          items:
+          - key: splunk-defaults.yml
+            path: default.yml
+      initContainers:
+      - name: seed-volumes
+        image: docker.io/splunk/splunk:9.4-rhel9
+        imagePullPolicy: IfNotPresent
+        command:
+        - /bin/bash
+        - -ec
+        - "for part in etc var; do\n  path=\"/seed/$part\"\n  if [[ ! -e \"$path/.campus-initialized\"\
+          \ ]]; then\n    cp -a \"/opt/splunk/$part/.\" \"$path/\"\n    chown splunk:splunk \"$path\"\n\
+          \    touch \"$path/.campus-initialized\"\n  fi\ndone\n"
+        securityContext:
+          runAsUser: 0
+          allowPrivilegeEscalation: false
+        volumeMounts:
+        - name: splunk-etc
+          mountPath: /seed/etc
+        - name: splunk-data
+          mountPath: /seed/var
+---
+# Порты разделены по назначению. Vector отправляет события через HEC, браузер
+# открывает Search, а проверка читает статистику из management API через
+# локальный проброс.
+apiVersion: v1
+kind: Service
+metadata:
+  name: splunk
+spec:
+  selector:
+    app: splunk
+  ports:
+  - name: web
+    port: 8000
+    targetPort: web
+  - name: hec
+    port: 8088
+    targetPort: hec
+  - name: management
+    port: 8089
+    targetPort: management

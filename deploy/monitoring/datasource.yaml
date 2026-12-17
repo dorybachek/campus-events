@@ -1,0 +1,13 @@
+# Этот файл связывает Grafana с внутренним Service Prometheus.
+# Постоянный uid campus-prometheus нужен запросам дашборда.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: campus-prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus.events-monitoring.svc.cluster.local:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 10s

@@ -1,0 +1,33 @@
+# После подключения HAProxy ограничиваем вход к Nginx подами балансировщика.
+# Прямой маршрут раннего этапа больше не нужен для итоговой схемы.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-ingress
+  namespace: events-edge
+spec:
+  podSelector:
+    matchLabels: {app: frontend}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: haproxy}
+      ports: [{protocol: TCP, port: 8080}]
+---
+# Сохраняем отдельный вход до внутреннего API для worker. Вход от HAProxy
+# задаётся другой политикой этапа 6.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-ingress
+  namespace: events-app
+spec:
+  podSelector:
+    matchLabels: {app: api}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: worker}
+      ports: [{protocol: TCP, port: 8000}]

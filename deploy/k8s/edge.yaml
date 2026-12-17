@@ -1,0 +1,57 @@
+# Nginx отдаёт статический интерфейс. ConfigMap позволяет менять сетевой
+# маршрут независимо от файлов приложения в образе.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: events-edge
+spec:
+  selector:
+    matchLabels: {app: frontend}
+  template:
+    metadata:
+      labels: {app: frontend}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: nginx
+          image: university-events-frontend:lab
+          imagePullPolicy: Never
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /, port: http}
+          resources:
+            requests: {cpu: 30m, memory: 24Mi}
+            limits: {cpu: 300m, memory: 96Mi}
+          volumeMounts:
+            - {name: nginx-config, mountPath: /etc/nginx/conf.d/default.conf, subPath: default.conf, readOnly: true}
+      volumes:
+        - name: nginx-config
+          configMap: {name: nginx-config}
+---
+# Внутренний Service frontend — стабильное назначение для HAProxy, когда
+# нужно отдать страницу и её ресурсы.
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: events-edge
+spec:
+  selector: {app: frontend}
+  ports:
+    - {name: http, port: 8080}
+---
+# NodePort web связывается с портом, опубликованным k3d. На раннем этапе он
+# ведёт в Nginx, затем selector меняют на HAProxy и в итоге на Caddy.
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: events-edge
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector: {app: frontend}
+  ports:
+    - {name: http, port: 8080, targetPort: http, nodePort: 30080}

@@ -1,0 +1,12 @@
+# Этот фрагмент общий для обоих этапов. Административный URL разрешён
+# с адресов ADMIN_IPS. remote_ip берёт IP сетевого соединения.
+# После этого само приложение дополнительно проверяет роль.
+@denied_admin {
+    path /api/admin /api/admin/*
+    not remote_ip {$ADMIN_IPS}
+}
+respond @denied_admin 403
+
+# После прохождения проверок Caddy передаёт запрос в HAProxy.
+# HAProxy отдельно выбирает Nginx для интерфейса или одну реплику API.
+reverse_proxy haproxy-http.events-edge.svc.cluster.local:8080

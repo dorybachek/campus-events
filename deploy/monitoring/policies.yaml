@@ -1,0 +1,226 @@
+# По умолчанию поды зоны мониторинга не принимают и не инициируют соединения.
+# Следующие политики включают только рабочие маршруты.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: events-monitoring}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# DNS нужен для поиска Kubernetes Service по имени. Запросы идут только на
+# CoreDNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: dns, namespace: events-monitoring}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+# Grafana может обращаться к Prometheus для графиков. Разрешён его HTTP-порт
+# внутри пространства мониторинга.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: grafana-to-prometheus, namespace: events-monitoring}
+spec:
+  podSelector:
+    matchLabels: {app: grafana}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: prometheus}
+      ports: [{protocol: TCP, port: 9090}]
+---
+# Исходящие соединения Prometheus разрешены к нужным экспортёрам по их
+# известным портам. Kubernetes API дополнительно разрешается отдельной
+# сгенерированной политикой.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: prometheus-access, namespace: events-monitoring}
+spec:
+  podSelector:
+    matchLabels: {app: prometheus}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: grafana}
+      ports: [{protocol: TCP, port: 9090}]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: grafana}
+      ports: [{protocol: TCP, port: 3000}]
+    - to:
+        - podSelector:
+            matchLabels: {app: node-exporter}
+      ports: [{protocol: TCP, port: 9100}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-app}
+          podSelector:
+            matchExpressions:
+              - {key: app, operator: In, values: [api, worker]}
+      ports: [{protocol: TCP, port: 9000}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-edge}
+          podSelector:
+            matchLabels: {app: gateway}
+      ports: [{protocol: TCP, port: 9180}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-edge}
+          podSelector:
+            matchLabels: {app: haproxy}
+      ports: [{protocol: TCP, port: 8404}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-edge}
+          podSelector:
+            matchLabels: {app: frontend}
+      ports: [{protocol: TCP, port: 9113}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-data}
+          podSelector:
+            matchLabels: {cnpg.io/cluster: events-pg}
+      ports: [{protocol: TCP, port: 9187}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-data}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: rabbitmq}
+      ports: [{protocol: TCP, port: 15692}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-data}
+          podSelector:
+            matchLabels: {app: redis}
+      ports: [{protocol: TCP, port: 9121}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: TCP, port: 9153}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: cert-manager}
+      ports: [{protocol: TCP, port: 9402}]
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - {key: kubernetes.io/metadata.name, operator: In, values: [cnpg-system, rabbitmq-system]}
+      ports: [{protocol: TCP, port: 8080}]
+---
+# Внутри зоны мониторинга разрешаем вход к метрикам Grafana и node-exporter,
+# а Grafana получает доступ к запросам Prometheus.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: metrics-ingress, namespace: events-monitoring}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [grafana, node-exporter]}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: prometheus}
+      ports: [{protocol: TCP, port: 3000}, {protocol: TCP, port: 9100}]
+---
+# API и worker принимают сбор метрик от Prometheus на отдельном порту. Порт
+# публичного HTTP приложения здесь не участвует.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: prometheus-to-app-metrics, namespace: events-app}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [api, worker]}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-monitoring}
+          podSelector:
+            matchLabels: {app: prometheus}
+      ports: [{protocol: TCP, port: 9000}]
+---
+# Prometheus получает метрики шлюза Caddy, балансировщика HAProxy и
+# экспортёра Nginx на их служебных портах.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: prometheus-to-edge-metrics, namespace: events-edge}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [gateway, haproxy, frontend]}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-monitoring}
+          podSelector:
+            matchLabels: {app: prometheus}
+      ports: [{protocol: TCP, port: 9180}, {protocol: TCP, port: 8404}, {protocol: TCP, port: 9113}]
+---
+# Разрешаем сбор метрик с подов PostgreSQL. Протокол данных базы защищён
+# отдельными правилами.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: prometheus-to-data-metrics, namespace: events-data}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: cnpg.io/cluster, operator: In, values: [events-pg]}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-monitoring}
+          podSelector:
+            matchLabels: {app: prometheus}
+      ports: [{protocol: TCP, port: 9187}]
+---
+# Правило выделяет метрики RabbitMQ в отдельный маршрут от Prometheus,
+# независимо от прикладного AMQP.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: prometheus-to-rabbitmq-metrics, namespace: events-data}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: rabbitmq}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-monitoring}
+          podSelector:
+            matchLabels: {app: prometheus}
+      ports: [{protocol: TCP, port: 15692}]
+---
+# Отдельный порт redis-exporter доступен Prometheus. Redis и exporter
+# общаются внутри одного pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: prometheus-to-redis-metrics, namespace: events-data}
+spec:
+  podSelector:
+    matchLabels: {app: redis}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-monitoring}
+          podSelector:
+            matchLabels: {app: prometheus}
+      ports: [{protocol: TCP, port: 9121}]

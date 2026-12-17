@@ -1,0 +1,89 @@
+# Headless Service возвращает через DNS адреса готовых pod API. HAProxy
+# использует эти адреса как отдельные назначения.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-headless
+  namespace: events-app
+spec:
+  clusterIP: None
+  selector: {app: api}
+  ports:
+    - {name: http, port: 8000}
+---
+# HAProxy слушает прикладной порт 8080 и служебный порт метрик 8404. Его
+# конфигурация поступает из ConfigMap.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: haproxy
+  namespace: events-edge
+spec:
+  selector:
+    matchLabels: {app: haproxy}
+  template:
+    metadata:
+      labels: {app: haproxy}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: haproxy
+          image: haproxy:3.2-alpine
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: metrics, containerPort: 8404}
+          readinessProbe:
+            httpGet: {path: /metrics, port: metrics}
+            periodSeconds: 3
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+          volumeMounts:
+            - {name: config, mountPath: /usr/local/etc/haproxy/haproxy.cfg, subPath: haproxy.cfg, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: haproxy-config}
+---
+# На этапе 6 HAProxy становится входом перед Nginx и API. Эта политика
+# открывает ему ровно нужные порты для маршрутизации.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: haproxy
+  namespace: events-edge
+spec:
+  podSelector:
+    matchLabels: {app: haproxy}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports: [{protocol: TCP, port: 8080}]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: frontend}
+      ports: [{protocol: TCP, port: 8080}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-app}
+          podSelector:
+            matchLabels: {app: api}
+      ports: [{protocol: TCP, port: 8000}]
+---
+# Вход на порт 8000 от HAProxy разрешается со стороны API. Исходящее и
+# входящее правила вместе образуют разрешённый поток.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-ingress-from-haproxy
+  namespace: events-app
+spec:
+  podSelector:
+    matchLabels: {app: api}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-edge}
+          podSelector:
+            matchLabels: {app: haproxy}
+      ports: [{protocol: TCP, port: 8000}]

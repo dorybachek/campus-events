@@ -1,0 +1,9 @@
+# Grafana автоматически читает дашборд из примонтированного каталога.
+# Его панели и PromQL-запросы находятся в campus.json.
+apiVersion: 1
+providers:
+  - name: campus
+    type: file
+    disableDeletion: true
+    options:
+      path: /etc/events/dashboards

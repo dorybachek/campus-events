@@ -1,0 +1,24 @@
+# Далее закреплены версии прямых и транзитивных зависимостей Python.
+# FastAPI и Uvicorn обслуживают HTTP, psycopg подключает PostgreSQL,
+# redis и pika работают с кэшем и брокером, prometheus-client
+# публикует показатели. Сборка читает этот список целиком.
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+fastapi==0.168.1
+h11==0.16.0
+idna==3.22
+opentelemetry-api==1.46.1
+pika==1.5.1
+prometheus-client==0.24.1
+psycopg==3.3.10
+psycopg-binary==3.3.10
+psycopg-pool==3.3.4
+pydantic==2.14.4
+pydantic-core==2.50.5
+redis==8.2.1
+starlette==1.10.0
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+uvicorn==0.57.0

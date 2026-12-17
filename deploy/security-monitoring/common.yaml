@@ -1,0 +1,348 @@
+# Vector работает от отдельного ServiceAccount, чтобы читать только служебные
+# данные Kubernetes, нужные при обогащении журналов.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: security-collector
+---
+# Доступ для чтения топологии кластера. Vector связывает строки журналов с
+# namespace, pod и контейнерами.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: events-security-collector
+rules:
+- apiGroups:
+  - ''
+  resources:
+  - pods
+  - namespaces
+  - nodes
+  verbs:
+  - list
+  - watch
+---
+# Связывает разрешения сборщика со служебной учётной записью Vector.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: events-security-collector
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: events-security-collector
+subjects:
+- kind: ServiceAccount
+  name: security-collector
+  namespace: events-security
+---
+# PVC Vector хранит буферы доставки, пока один из приёмников журналов
+# остановлен.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vector-data
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 3Gi
+---
+# Vector читает /var/log/pods только на чтение и отправляет нормализованные
+# записи в выбранные приёмники. Одна реплика пользуется собственным томом.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vector
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: &id001
+      app: vector
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: true
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: vector
+        image: docker.io/timberio/vector:0.61.0-debian
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: api
+          containerPort: 8686
+        resources:
+          requests:
+            cpu: 50m
+            memory: 50Mi
+          limits:
+            cpu: 600m
+            memory: 192Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        # Перед стартом подставляем имя узла и токены из окружения в файл
+        # с ограниченными правами. Шаблон из ConfigMap при этом сохраняется
+        # без реквизитов, а готовая конфигурация используется только внутри pod.
+        command:
+        - /bin/sh
+        - -ec
+        - |
+          umask 077
+          config=$(mktemp /tmp/vector-campus.XXXXXX.yaml)
+          awk '{
+            gsub(/\$\{VECTOR_SELF_NODE_NAME\}/, ENVIRON["VECTOR_SELF_NODE_NAME"])
+            gsub(/\$\{SPLUNK_HEC_TOKEN\}/, ENVIRON["SPLUNK_HEC_TOKEN"])
+            gsub(/\$\{GRAYLOG_GELF_TOKEN\}/, ENVIRON["GRAYLOG_GELF_TOKEN"])
+            print
+          }' /etc/vector-campus/vector.yaml > "$config"
+          exec vector --config "$config"
+        env:
+        - name: VECTOR_SELF_NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: SPLUNK_HEC_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: splunk-access
+              key: SPLUNK_HEC_TOKEN
+        - name: GRAYLOG_GELF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: graylog-access
+              key: GRAYLOG_GELF_TOKEN
+        volumeMounts:
+        - name: vector-data
+          mountPath: /var/lib/vector
+        - name: pods
+          mountPath: /var/log/pods
+          readOnly: true
+        - name: vector-config
+          mountPath: /etc/vector-campus
+          readOnly: true
+        startupProbe:
+          httpGet: &id002
+            path: /health
+            port: api
+          periodSeconds: 5
+          failureThreshold: 84
+        readinessProbe:
+          httpGet: *id002
+          periodSeconds: 5
+          timeoutSeconds: 3
+      serviceAccountName: security-collector
+      volumes:
+      - name: vector-data
+        persistentVolumeClaim:
+          claimName: vector-data
+      - name: pods
+        hostPath:
+          path: /var/log/pods
+          type: Directory
+      - name: vector-config
+        configMap:
+          name: vector-config
+---
+# Том Alertmanager сохраняет служебные данные, которые нужны между
+# перезапусками.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: alertmanager-data
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 256Mi
+---
+# Alertmanager группирует события Prometheus и отправляет письма в Mailpit.
+# Правила маршрутизации находятся в alertmanager.yml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: &id001
+      app: alertmanager
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 65534
+        fsGroup: 65534
+      containers:
+      - name: alertmanager
+        image: docker.io/prom/alertmanager:v0.28.1
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 9093
+        resources:
+          requests:
+            cpu: 20m
+            memory: 25Mi
+          limits:
+            cpu: 200m
+            memory: 96Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        args:
+        - --config.file=/etc/campus/alertmanager.yml
+        - --storage.path=/alertmanager
+        - --cluster.listen-address=
+        - --data.retention=48h
+        volumeMounts:
+        - name: alertmanager-data
+          mountPath: /alertmanager
+        - name: alertmanager-config
+          mountPath: /etc/campus
+          readOnly: true
+        startupProbe:
+          httpGet: &id002
+            path: /-/ready
+            port: http
+          periodSeconds: 5
+          failureThreshold: 84
+        readinessProbe:
+          httpGet: *id002
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+      - name: alertmanager-data
+        persistentVolumeClaim:
+          claimName: alertmanager-data
+      - name: alertmanager-config
+        configMap:
+          name: alertmanager-config
+---
+# Внутренний адрес для доставки срабатываний Prometheus в Alertmanager.
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+spec:
+  selector:
+    app: alertmanager
+  ports:
+  - name: http
+    port: 9093
+    targetPort: http
+---
+# Том Mailpit сохраняет локальные письма учебного стенда после остановки pod.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mailpit-data
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 256Mi
+---
+# Mailpit принимает SMTP внутри кластера и показывает накопленные письма в
+# браузере через port-forward.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mailpit
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: &id001
+      app: mailpit
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 65534
+        fsGroup: 65534
+      containers:
+      - name: mailpit
+        image: docker.io/axllent/mailpit:v1.27.7
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: smtp
+          containerPort: 1025
+        - name: http
+          containerPort: 8025
+        resources:
+          requests:
+            cpu: 15m
+            memory: 20Mi
+          limits:
+            cpu: 150m
+            memory: 64Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: MP_DATABASE
+          value: /data/mailpit.db
+        - name: MP_MAX_MESSAGES
+          value: '100'
+        volumeMounts:
+        - name: mailpit-data
+          mountPath: /data
+        startupProbe:
+          httpGet: &id002
+            path: /readyz
+            port: http
+          periodSeconds: 5
+          failureThreshold: 84
+        readinessProbe:
+          httpGet: *id002
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+      - name: mailpit-data
+        persistentVolumeClaim:
+          claimName: mailpit-data
+---
+# SMTP доступен для Alertmanager отдельно от HTTP-интерфейса, который
+# открывается администратором локально.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mailpit
+spec:
+  selector:
+    app: mailpit
+  ports:
+  - name: smtp
+    port: 1025
+    targetPort: smtp
+  - name: http
+    port: 8025
+    targetPort: http

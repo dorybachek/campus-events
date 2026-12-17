@@ -1,0 +1,19 @@
+# Только API может инициировать соединение к pod PostgreSQL на порту 5432.
+# Разрешение выделено в отдельный файл, чтобы можно было проверить отзыв и
+# восстановление правила на учебном стенде.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-to-postgres
+  namespace: events-app
+spec:
+  podSelector:
+    matchLabels: {app: api}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: events-data}
+          podSelector:
+            matchLabels: {cnpg.io/cluster: events-pg}
+      ports: [{protocol: TCP, port: 5432}]

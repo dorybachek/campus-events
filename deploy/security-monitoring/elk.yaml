@@ -1,0 +1,316 @@
+# Постоянный том для индексов Elasticsearch. Переключение профиля
+# останавливает pod и сохраняет этот том.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: elasticsearch-data
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 3Gi
+---
+# Elasticsearch индексирует нормализованные журналы. Поскольку это стенд с
+# одним экземпляром, discovery работает в режиме single-node, а размер JVM
+# ограничен.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: elasticsearch
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: &id001
+      app: elasticsearch
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+      - name: elasticsearch
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.19.26
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 9200
+        resources:
+          requests:
+            cpu: 180m
+            memory: 512Mi
+          limits:
+            cpu: 1200m
+            memory: 1100Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: discovery.type
+          value: single-node
+        - name: xpack.security.enabled
+          value: 'true'
+        - name: xpack.security.enrollment.enabled
+          value: 'false'
+        - name: xpack.security.http.ssl.enabled
+          value: 'false'
+        - name: xpack.security.transport.ssl.enabled
+          value: 'false'
+        - name: node.store.allow_mmap
+          value: 'false'
+        - name: ingest.geoip.downloader.enabled
+          value: 'false'
+        - name: ES_JAVA_OPTS
+          value: -Xms384m -Xmx384m
+        - name: ELASTIC_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: elastic-access
+              key: ELASTIC_PASSWORD
+        volumeMounts:
+        - name: elasticsearch-data
+          mountPath: /usr/share/elasticsearch/data
+        startupProbe:
+          tcpSocket: &id002
+            port: http
+          periodSeconds: 5
+          failureThreshold: 84
+        readinessProbe:
+          tcpSocket: *id002
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+      - name: elasticsearch-data
+        persistentVolumeClaim:
+          claimName: elasticsearch-data
+---
+# Logstash пишет индексы через этот внутренний Service, Kibana выполняет
+# через него поисковые запросы.
+apiVersion: v1
+kind: Service
+metadata:
+  name: elasticsearch
+spec:
+  selector:
+    app: elasticsearch
+  ports:
+  - name: http
+    port: 9200
+    targetPort: http
+---
+# Том дисковой очереди Logstash сохраняет ожидающие доставки события между
+# перезапусками.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: logstash-data
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+# Logstash принимает NDJSON, преобразует время и записывает события в
+# Elasticsearch от ограниченной учётной записи campus_logstash.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logstash
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: &id001
+      app: logstash
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        fsGroup: 1000
+      containers:
+      - name: logstash
+        image: docker.elastic.co/logstash/logstash:8.19.26
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8080
+        resources:
+          requests:
+            cpu: 160m
+            memory: 330Mi
+          limits:
+            cpu: 1000m
+            memory: 750Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        args:
+        - -f
+        - /etc/campus/logstash.conf
+        env:
+        - name: LS_JAVA_OPTS
+          value: -Xms224m -Xmx224m
+        - name: PIPELINE_WORKERS
+          value: '1'
+        - name: PIPELINE_BATCH_SIZE
+          value: '50'
+        - name: QUEUE_TYPE
+          value: persisted
+        - name: QUEUE_MAX_BYTES
+          value: 256mb
+        - name: XPACK_MONITORING_ENABLED
+          value: 'false'
+        - name: LOGSTASH_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: elk-ingest
+              key: LOGSTASH_PASSWORD
+        volumeMounts:
+        - name: logstash-config
+          mountPath: /etc/campus
+          readOnly: true
+        - name: logstash-data
+          mountPath: /usr/share/logstash/data
+        startupProbe:
+          tcpSocket: &id002
+            port: http
+          periodSeconds: 5
+          failureThreshold: 84
+        readinessProbe:
+          tcpSocket: *id002
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+      - name: logstash-config
+        configMap:
+          name: logstash-config
+      - name: logstash-data
+        persistentVolumeClaim:
+          claimName: logstash-data
+---
+# Вход HTTP для потока Vector. Сетевое правило разрешает этот порт только
+# сборщику журналов.
+apiVersion: v1
+kind: Service
+metadata:
+  name: logstash
+spec:
+  selector:
+    app: logstash
+  ports:
+  - name: http
+    port: 8080
+    targetPort: http
+---
+# Kibana даёт интерфейс Discover поверх индексов Elasticsearch. Логин
+# администратора хранится локально, а внутреннее подключение использует
+# отдельную сервисную учётную запись.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kibana
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: &id001
+      app: kibana
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        fsGroup: 1000
+      containers:
+      - name: kibana
+        image: docker.elastic.co/kibana/kibana:8.19.26
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 5601
+        resources:
+          requests:
+            cpu: 120m
+            memory: 380Mi
+          limits:
+            cpu: 900m
+            memory: 1450Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: ELASTICSEARCH_HOSTS
+          value: '["http://elasticsearch:9200"]'
+        - name: ELASTICSEARCH_USERNAME
+          value: kibana_system
+        - name: ELASTICSEARCH_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: kibana-access
+              key: KIBANA_PASSWORD
+        - name: XPACK_SECURITY_ENCRYPTIONKEY
+          valueFrom:
+            secretKeyRef:
+              name: kibana-access
+              key: KIBANA_KEY
+        - name: XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY
+          valueFrom:
+            secretKeyRef:
+              name: kibana-access
+              key: KIBANA_OBJECTS_KEY
+        - name: NODE_OPTIONS
+          value: --max-old-space-size=960
+        - name: TELEMETRY_ENABLED
+          value: 'false'
+        - name: XPACK_FLEET_ENABLED
+          value: 'false'
+        - name: SERVER_HOST
+          value: 0.0.0.0
+        startupProbe:
+          httpGet: &id002
+            path: /login
+            port: http
+          periodSeconds: 5
+          failureThreshold: 84
+        readinessProbe:
+          httpGet: *id002
+          periodSeconds: 5
+          timeoutSeconds: 3
+---
+# Веб-порт Kibana открывается на ноутбуке временным пробросом, когда активен
+# профиль elk.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kibana
+spec:
+  selector:
+    app: kibana
+  ports:
+  - name: http
+    port: 5601
+    targetPort: http

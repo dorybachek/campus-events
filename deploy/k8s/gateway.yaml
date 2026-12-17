@@ -1,0 +1,71 @@
+# Внутренний Service HAProxy — назначение для Caddy на порту 8080. Через него
+# не публикуется внешний NodePort.
+apiVersion: v1
+kind: Service
+metadata:
+  name: haproxy-http
+  namespace: events-edge
+spec:
+  selector: {app: haproxy}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Caddy читает конфигурацию и сертификат из отдельных томов только на чтение.
+# Одна реплика нужна потому, что счётчик лимита живёт внутри процесса Caddy.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: events-edge
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: gateway}
+  # The rate window is process-local, so only one pod serves the public service.
+  strategy: {type: Recreate}
+  template:
+    metadata:
+      labels: {app: gateway}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: caddy
+          image: caddy:2.11.9-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: https, containerPort: 8443}
+          readinessProbe:
+            tcpSocket: {port: https}
+            periodSeconds: 2
+          envFrom:
+            - configMapRef: {name: gateway-settings}
+          resources:
+            requests: {cpu: 30m, memory: 32Mi}
+            limits: {cpu: "1", memory: 128Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/caddy, readOnly: true}
+            - {name: tls, mountPath: /run/tls, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: gateway-config}
+        - name: tls
+          secret: {secretName: gateway-tls}
+---
+# Шлюз принимает HTTPS, а его исходящие подключения ограничены портом
+# HAProxy. Из шлюза нет прямого пути в PostgreSQL или Redis.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway
+  namespace: events-edge
+spec:
+  podSelector:
+    matchLabels: {app: gateway}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports: [{protocol: TCP, port: 8443}]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: haproxy}
+      ports: [{protocol: TCP, port: 8080}]

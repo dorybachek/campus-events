@@ -1,0 +1,330 @@
+# Том MongoDB хранит прикладную конфигурацию Graylog.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mongo-data
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+# MongoDB обслуживает Graylog и получает учётные данные из Secret.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mongo
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: &id001
+      app: mongo
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: mongo
+        image: docker.io/library/mongo:7.0
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: mongo
+          containerPort: 27017
+        resources:
+          requests:
+            cpu: 70m
+            memory: 100Mi
+          limits:
+            cpu: 500m
+            memory: 460Mi
+        args:
+        - --wiredTigerCacheSizeGB
+        - '0.25'
+        env:
+        - name: MONGO_INITDB_ROOT_USERNAME
+          value: campus_logs
+        - name: MONGO_INITDB_ROOT_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: graylog-mongo
+              key: MONGO_PASSWORD
+        volumeMounts:
+        - name: mongo-data
+          mountPath: /data/db
+        startupProbe:
+          tcpSocket: &id002
+            port: mongo
+          periodSeconds: 5
+          failureThreshold: 84
+        readinessProbe:
+          tcpSocket: *id002
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+      - name: mongo-data
+        persistentVolumeClaim:
+          claimName: mongo-data
+---
+# Внутренний адрес базы конфигурации. Вход к нему ограничен pod Graylog.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongo
+spec:
+  selector:
+    app: mongo
+  ports:
+  - name: mongo
+    port: 27017
+    targetPort: mongo
+---
+# Том индексов OpenSearch хранит проиндексированные журналы Graylog отдельно
+# от MongoDB.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: graylog-index
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 3Gi
+---
+# OpenSearch отвечает за поиск и индексацию. На учебном стенде запущен один
+# экземпляр с ограниченным размером JVM и доступом по внутренней сети.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: graylog-search
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: &id001
+      app: graylog-search
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        fsGroup: 1000
+      containers:
+      - name: graylog-search
+        image: university-events-opensearch:2.19.6
+        imagePullPolicy: Never
+        ports:
+        - name: http
+          containerPort: 9200
+        resources:
+          requests:
+            cpu: 150m
+            memory: 330Mi
+          limits:
+            cpu: 1000m
+            memory: 960Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        args:
+        - -Ediscovery.type=single-node
+        - -Enetwork.host=0.0.0.0
+        - -Enode.store.allow_mmap=false
+        env:
+        - name: OPENSEARCH_JAVA_OPTS
+          value: -Xms384m -Xmx384m
+        volumeMounts:
+        - name: graylog-index
+          mountPath: /usr/share/opensearch/data
+        startupProbe:
+          httpGet: &id002
+            path: /
+            port: http
+          periodSeconds: 5
+          failureThreshold: 84
+        readinessProbe:
+          httpGet: *id002
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+      - name: graylog-index
+        persistentVolumeClaim:
+          claimName: graylog-index
+---
+# Сервис поискового движка существует внутри Kubernetes и разрешён сетевой
+# политикой только для Graylog.
+apiVersion: v1
+kind: Service
+metadata:
+  name: graylog-search
+spec:
+  selector:
+    app: graylog-search
+  ports:
+  - name: http
+    port: 9200
+    targetPort: http
+---
+# Этот том сохраняет рабочие файлы и локальный журнал Graylog после смены
+# профиля.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: graylog-data
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+# Graylog принимает GELF от Vector и передаёт документы в OpenSearch. При
+# первом запуске initContainer копирует исходные настройки образа в новый
+# том.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: graylog
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: &id001
+      app: graylog
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        fsGroup: 1100
+      initContainers:
+      - name: seed-config
+        image: docker.io/graylog/graylog:6.3
+        imagePullPolicy: IfNotPresent
+        command:
+        - /bin/sh
+        - -ec
+        - |
+          if [ ! -f /seed/config/graylog.conf ]; then
+            mkdir -p /seed/config
+            cp -R /usr/share/graylog/data/config/. /seed/config/
+          fi
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1100
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: graylog-data
+          mountPath: /seed
+      containers:
+      - name: graylog
+        image: docker.io/graylog/graylog:6.3
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: web
+          containerPort: 9000
+        - name: gelf
+          containerPort: 12201
+        resources:
+          requests:
+            cpu: 130m
+            memory: 330Mi
+          limits:
+            cpu: 1200m
+            memory: 900Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+            add:
+            # The upstream Java executable carries this file capability.
+            - NET_BIND_SERVICE
+        env:
+        - name: GRAYLOG_PASSWORD_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: graylog-access
+              key: GRAYLOG_PASSWORD_SECRET
+        - name: GRAYLOG_ROOT_PASSWORD_SHA2
+          valueFrom:
+            secretKeyRef:
+              name: graylog-access
+              key: GRAYLOG_ROOT_PASSWORD_SHA2
+        - name: MONGO_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: graylog-mongo
+              key: MONGO_PASSWORD
+        - name: GRAYLOG_MONGODB_URI
+          value: mongodb://campus_logs:$(MONGO_PASSWORD)@mongo:27017/graylog?authSource=admin
+        - name: GRAYLOG_ELASTICSEARCH_HOSTS
+          value: http://graylog-search:9200
+        - name: GRAYLOG_SKIP_PREFLIGHT_CHECKS
+          value: 'true'
+        - name: GRAYLOG_HTTP_BIND_ADDRESS
+          value: 0.0.0.0:9000
+        - name: GRAYLOG_HTTP_EXTERNAL_URI
+          value: http://127.0.0.1:9000/
+        - name: GRAYLOG_SERVER_JAVA_OPTS
+          value: -Xms384m -Xmx384m
+        - name: GRAYLOG_PROCESSBUFFER_PROCESSORS
+          value: '2'
+        - name: GRAYLOG_OUTPUTBUFFER_PROCESSORS
+          value: '2'
+        - name: GRAYLOG_MESSAGE_JOURNAL_MAX_SIZE
+          value: 512mb
+        volumeMounts:
+        - name: graylog-data
+          mountPath: /usr/share/graylog/data
+        startupProbe:
+          httpGet: &id002
+            path: /api/system/lbstatus
+            port: web
+          periodSeconds: 5
+          failureThreshold: 84
+        readinessProbe:
+          httpGet: *id002
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+      - name: graylog-data
+        persistentVolumeClaim:
+          claimName: graylog-data
+---
+# У сервиса два назначения: HTTP для поиска в браузере через локальный
+# проброс и GELF для входящего потока логов от Vector.
+apiVersion: v1
+kind: Service
+metadata:
+  name: graylog
+spec:
+  selector:
+    app: graylog
+  ports:
+  - name: web
+    port: 9000
+    targetPort: web
+  - name: gelf
+    port: 12201
+    targetPort: gelf

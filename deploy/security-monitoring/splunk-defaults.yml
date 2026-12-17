@@ -1,0 +1,7 @@
+# Включает HTTP Event Collector для Vector. HTTP используется на
+# внутреннем порту учебной зоны, а доступ ограничен токеном и NetworkPolicy.
+splunk:
+  hec:
+    enable: true
+    ssl: false
+    port: 8088

@@ -1,0 +1,3 @@
+[
+  {"targets": ["alertmanager.events-security.svc.cluster.local:9093"]}
+]

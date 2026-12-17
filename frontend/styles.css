@@ -1,0 +1,90 @@
+/*
+ * Базовая палитра и шрифт страницы. Переменные используются повторно
+ * в кнопках, тексте и рамках, чтобы компоненты выглядели согласованно.
+ */
+:root {
+  color-scheme: light;
+  font-family: system-ui, sans-serif;
+  color: #1b2823;
+  background: #f6f5ed;
+  --green: #164d3a;
+  --muted: #52645a;
+  --line: #d6dfd2;
+}
+
+* { box-sizing: border-box; }
+/*
+ * JavaScript показывает и скрывает разделы атрибутом hidden. Правило важно
+ * для элементов, у которых отдельно задан display: flex или grid.
+ */
+[hidden] { display: none !important; }
+body { margin: 0; min-width: 280px; }
+h1, h2, p { margin: 0; }
+a { color: var(--green); }
+/*
+ * Общий контейнер ограничивает ширину на большом экране, а на узком
+ * оставляет боковые отступы и позволяет навигации переноситься.
+ */
+.shell { width: min(70rem, calc(100% - 2.5rem)); margin-inline: auto; }
+.site-header { background: #fbfcf7; border-bottom: 1px solid var(--line); }
+.header-content, .intro, .section-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; }
+.header-content { padding-block: 0.9rem; }
+.wordmark { text-decoration: none; font-size: 1.1rem; font-weight: 750; color: #1b2823; }
+.wordmark span { color: #5b816a; }
+nav, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+button { min-height: 2.5rem; border: 1px solid var(--green); border-radius: 0.55rem; font: inherit; font-weight: 650; color: white; background: var(--green); padding: 0.48rem 0.9rem; cursor: pointer; }
+button:hover:not(:disabled) { filter: brightness(1.18); }
+button:disabled { opacity: 0.56; cursor: not-allowed; }
+/*
+ * Видимая обводка показывает текущий элемент при переходах с клавиатуры.
+ */
+button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible { outline: 3px solid #588765; outline-offset: 2px; }
+.secondary, .tab, .text-button { background: transparent; color: var(--green); border-color: var(--line); }
+.tab, .text-button { border-color: transparent; }
+.tab[aria-pressed="true"] { background: #dfece0; }
+.text-button { color: #96372c; }
+.intro { padding-block: clamp(2rem, 6vw, 4.5rem) 1.5rem; }
+h1 { font-family: Georgia, serif; font-size: clamp(2.1rem, 6vw, 3.8rem); font-weight: 500; letter-spacing: -0.04em; }
+.intro p { margin-top: 0.65rem; color: var(--muted); }
+/*
+ * Общие сообщения и ошибки форм имеют разные состояния оформления.
+ * Текст сообщения и его размещение регулирует app.js.
+ */
+.status { margin-bottom: 1rem; padding: 0.8rem 1rem; border-radius: 0.55rem; background: #e1eee3; }
+.status.is-error, .form-error { color: #81291f; background: #fae9e5; }
+/*
+ * Сетка подбирает число карточек по доступной ширине. min(100%, 19rem)
+ * позволяет даже самой узкой колонке поместиться в контейнер.
+ */
+.event-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: 1rem; }
+.event-card, .reports, dialog { background: #fffefa; border: 1px solid var(--line); border-radius: 1rem; }
+.event-card { display: flex; flex-direction: column; align-items: flex-start; padding: 1.25rem; gap: 0.72rem; overflow-wrap: anywhere; }
+.event-card h2 { font-size: 1.3rem; }
+.event-date, .description { color: var(--muted); }
+.availability { margin-top: auto; padding-top: 0.5rem; font-weight: 650; }
+.signed-up { font-size: 0.92rem; color: var(--green); }
+/*
+ * Общий стиль для списков выгрузок и пользователей. В строках могут быть
+ * длинные значения и действия, поэтому разрешён перенос элементов.
+ */
+.reports { padding: 1.1rem 1.25rem; margin-block: 1.2rem; }
+.reports ul { margin: 0.75rem 0 0; padding: 0; list-style: none; }
+.reports li { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0.6rem; padding: 0.65rem 0; border-top: 1px solid var(--line); }
+.report-meta { margin-top: 0.2rem; color: var(--muted); font-size: 0.9rem; }
+main { padding-bottom: 3rem; }
+/*
+ * Формы ограничены по ширине. Для телефона двухколоночная строка даты
+ * и вместимости ниже переходит в одну колонку.
+ */
+dialog { width: min(31rem, calc(100% - 2rem)); padding: 1.4rem; color: inherit; }
+dialog::backdrop { background: #18241f99; }
+form, label { display: grid; gap: 0.55rem; }
+form { gap: 0.9rem; }
+label { font-weight: 650; }
+input, textarea { width: 100%; min-width: 0; padding: 0.6rem; font: inherit; font-weight: 400; color: inherit; border: 1px solid #9faea2; border-radius: 0.5rem; }
+.form-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 0.6rem; }
+.form-error { padding: 0.7rem; border-radius: 0.5rem; }
+form .actions { justify-content: flex-end; }
+@media (max-width: 440px) { .form-row { grid-template-columns: 1fr; } }
+#account { color: var(--muted); font-size: .9rem; }
+select { padding: .5rem; border: 1px solid var(--line); border-radius: .5rem; background: white; color: inherit; font: inherit; }

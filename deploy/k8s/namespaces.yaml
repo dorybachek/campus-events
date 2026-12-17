@@ -1,0 +1,19 @@
+# events-edge — входящий периметр. Здесь находятся Caddy, HAProxy и Nginx.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: events-edge
+---
+# events-app — прикладные процессы. API принимает запросы, worker выполняет
+# CSV.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: events-app
+---
+# events-data — PostgreSQL, Redis и RabbitMQ. Другие зоны подключаются только
+# по явным NetworkPolicy.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: events-data

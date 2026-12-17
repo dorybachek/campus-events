@@ -1,0 +1,96 @@
+# Deployment хранит желаемую конфигурацию API и восстанавливает pod после
+# сбоев. Пароли получаются из Secret, а подключение для записи идёт через
+# сервис PostgreSQL rw, указывающий на актуальную primary.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: events-app
+spec:
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api}
+    spec:
+      # API не обращается к управляющему Kubernetes API. Поэтому токен
+      # ServiceAccount не монтируется в его pod.
+      automountServiceAccountToken: false
+      containers:
+        - name: api
+          image: university-events-app:lab
+          imagePullPolicy: Never
+          args: ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]
+          envFrom:
+            - secretRef: {name: api-credentials}
+            - secretRef: {name: broker-credentials}
+            - secretRef: {name: worker-credentials}
+          env:
+            - {name: PGHOST, value: events-pg-rw.events-data.svc.cluster.local}
+            - {name: PGDATABASE, value: events}
+            - {name: PGUSER, value: events}
+            - {name: PGSSLMODE, value: require}
+            - {name: REDIS_HOST, value: redis.events-data.svc.cluster.local}
+            - {name: RABBITMQ_HOST, value: rabbitmq.events-data.svc.cluster.local}
+          ports:
+            - {name: http, containerPort: 8000}
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 192Mi}
+          # Startup ждёт исходного старта процесса. Readiness исключает API из
+          # выдачи трафика при сбое PostgreSQL, а лёгкая liveness-проверка
+          # проверяет, что сам HTTP-процесс отвечает.
+          startupProbe:
+            httpGet: {path: /api/hello, port: http}
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: {path: /health/ready, port: http}
+            periodSeconds: 2
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet: {path: /api/hello, port: http}
+            periodSeconds: 10
+---
+# Этот Service даёт API стабильное имя для worker и базового профиля, даже
+# когда адрес pod меняется.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: events-app
+spec:
+  selector: {app: api}
+  ports:
+    - {name: http, port: 8000}
+---
+# Worker использует тот же образ Python, но запускает обработчик очереди.
+# Получает данные по внутреннему HTTP API и подключается к RabbitMQ.
+# Публичных портов для него нет.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: events-app
+spec:
+  selector:
+    matchLabels: {app: worker}
+  template:
+    metadata:
+      labels: {app: worker}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: worker
+          image: university-events-app:lab
+          imagePullPolicy: Never
+          args: ["python", "-m", "app.worker"]
+          envFrom:
+            - secretRef: {name: broker-credentials}
+            - secretRef: {name: worker-credentials}
+          env:
+            - {name: API_URL, value: "http://api.events-app.svc.cluster.local:8000"}
+            - {name: RABBITMQ_HOST, value: rabbitmq.events-data.svc.cluster.local}
+          resources:
+            requests: {cpu: 50m, memory: 48Mi}
+            limits: {cpu: 400m, memory: 128Mi}
